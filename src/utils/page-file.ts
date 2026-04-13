@@ -9,6 +9,7 @@ type Metadata = {
 	tldrawVersion: string;
 	previewIsOutdated?: boolean;
 	transcript?: string;
+	transcriptStrokesHash?: string; // Hash of strokes when transcript was generated
 };
 
 export type InkFileData = {

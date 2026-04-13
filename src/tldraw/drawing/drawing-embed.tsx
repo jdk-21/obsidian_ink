@@ -1,66 +1,81 @@
 import "./drawing-embed.scss";
 import * as React from "react";
 import { useRef, useState } from "react";
-import { TldrawDrawingEditor, TldrawDrawingEditorWrapper } from "./tldraw-drawing-editor";
+import {
+	TldrawDrawingEditor,
+	TldrawDrawingEditorWrapper,
+} from "./tldraw-drawing-editor";
 import InkPlugin from "../../main";
-import { InkFileData } from "../../utils/page-file";
-import { TFile } from "obsidian";
+import { InkFileData, stringifyPageData } from "../../utils/page-file";
+import { Notice, TFile } from "obsidian";
 import { rememberDrawingFile } from "src/utils/rememberDrawingFile";
 import { GlobalSessionState } from "src/logic/stores";
 import { useDispatch, useSelector } from "react-redux";
-import { DrawingEmbedPreview, DrawingEmbedPreviewWrapper } from "./drawing-embed-preview/drawing-embed-preview";
+import {
+	DrawingEmbedPreview,
+	DrawingEmbedPreviewWrapper,
+} from "./drawing-embed-preview/drawing-embed-preview";
 import { openInkFile } from "src/utils/open-file";
 import { nanoid } from "nanoid";
 import { embedShouldActivateImmediately } from "src/utils/storage";
 import classNames from "classnames";
 import { atom, useAtom, useSetAtom } from "jotai";
-import { DRAWING_INITIAL_WIDTH, DRAWING_INITIAL_ASPECT_RATIO } from "src/constants";
+import {
+	DRAWING_INITIAL_WIDTH,
+	DRAWING_INITIAL_ASPECT_RATIO,
+} from "src/constants";
 import { getFullPageWidth } from "src/utils/getFullPageWidth";
 import { verbose } from "src/utils/log-to-console";
-const emptyDrawingSvgStr = require('../../placeholders/empty-drawing-embed.svg');
+import { getOcrProvider } from "src/services/ocr/ocr-service";
+import { getInkFileData } from "src/utils/getInkFileData";
+import { computeStrokesHash } from "src/services/ocr/stroke-extractor";
+const emptyDrawingSvgStr = require("../../placeholders/empty-drawing-embed.svg");
 
 ///////
 ///////
-
 
 export enum DrawingEmbedState {
-	preview = 'preview',
-	loadingEditor = 'loadingEditor',
-	editor = 'editor',
-	loadingPreview = 'unloadingEditor',
+	preview = "preview",
+	loadingEditor = "loadingEditor",
+	editor = "editor",
+	loadingPreview = "unloadingEditor",
 }
-export const embedStateAtom = atom(DrawingEmbedState.preview)
+export const embedStateAtom = atom(DrawingEmbedState.preview);
 export const previewActiveAtom = atom<boolean>((get) => {
 	const embedState = get(embedStateAtom);
-	return embedState !== DrawingEmbedState.editor
-})
+	return embedState !== DrawingEmbedState.editor;
+});
 export const editorActiveAtom = atom<boolean>((get) => {
 	const embedState = get(embedStateAtom);
-	return embedState !== DrawingEmbedState.preview
-})
+	return embedState !== DrawingEmbedState.preview;
+});
 
 ///////
 
 export type DrawingEditorControls = {
-	save: Function,
-	saveAndHalt: Function,
-}
+	save: Function;
+	saveAndHalt: Function;
+};
 
-export function DrawingEmbed (props: {
-	plugin: InkPlugin,
-	drawingFileRef: TFile,
-	pageData: InkFileData,
-	saveSrcFile: (pageData: InkFileData) => {},
-	setEmbedProps: (width: number, height: number) => void,
-	remove: Function,
-	width?: number,
-	aspectRatio?: number,
+export function DrawingEmbed(props: {
+	plugin: InkPlugin;
+	drawingFileRef: TFile;
+	pageData: InkFileData;
+	saveSrcFile: (pageData: InkFileData) => {};
+	setEmbedProps: (width: number, height: number) => void;
+	remove: Function;
+	width?: number;
+	aspectRatio?: number;
+	onEditorClosed?: (pageData: InkFileData) => Promise<void>;
 }) {
 	const embedContainerElRef = useRef<HTMLDivElement>(null);
 	const resizeContainerElRef = useRef<HTMLDivElement>(null);
 	const editorControlsRef = useRef<DrawingEditorControls>();
+	const lastSavedPageDataRef = useRef<InkFileData>(props.pageData);
 	const embedWidthRef = useRef<number>(props.width || DRAWING_INITIAL_WIDTH);
-	const embedAspectRatioRef = useRef<number>(props.aspectRatio || DRAWING_INITIAL_ASPECT_RATIO);
+	const embedAspectRatioRef = useRef<number>(
+		props.aspectRatio || DRAWING_INITIAL_ASPECT_RATIO,
+	);
 	// const previewFilePath = getPreviewFileResourcePath(props.plugin, props.fileRef)
 	// const [embedId] = useState<string>(nanoid());
 	// const activeEmbedId = useSelector((state: GlobalSessionState) => state.activeEmbedId);
@@ -69,101 +84,176 @@ export function DrawingEmbed (props: {
 	const setEmbedState = useSetAtom(embedStateAtom);
 
 	// On first mount
-	React.useEffect( () => {
-		if(embedShouldActivateImmediately()) {
+	React.useEffect(() => {
+		if (embedShouldActivateImmediately()) {
 			// dispatch({ type: 'global-session/setActiveEmbedId', payload: embedId })
-			setTimeout( () => {
+			setTimeout(() => {
 				switchToEditMode();
-			},200);
+			}, 200);
 		}
-		
-		window.addEventListener('resize', handleResize);
+
+		window.addEventListener("resize", handleResize);
 		handleResize();
 
-        return () => {
-			window.removeEventListener('resize', handleResize);
-		}
-	}, [])
+		return () => {
+			window.removeEventListener("resize", handleResize);
+		};
+	}, []);
 
 	// let isActive = (embedId === activeEmbedId);
 	// if(!isActive && state === 'edit') {
 	// 	saveAndSwitchToPreviewMode();
 	// }
 
+	const [transcript, setTranscript] = useState<string | undefined>(props.pageData.meta.transcript);
+	const [strokesHash, setStrokesHash] = useState<string | undefined>(props.pageData.meta.transcriptStrokesHash);
+	const [isRecognizing, setIsRecognizing] = useState(false);
+
+	const runOcrRecognition = async (): Promise<string | null> => {
+		const provider = getOcrProvider(props.plugin.settings);
+		if (!provider) {
+			new Notice(
+				"No OCR provider configured. Go to Settings → Ink → Handwriting Recognition to set one up.",
+				6000,
+			);
+			return null;
+		}
+
+		setIsRecognizing(true);
+		new Notice("Recognizing handwriting...");
+
+		try {
+			const currentPageData = await getInkFileData(props.plugin, props.drawingFileRef);
+			if (!currentPageData) return null;
+
+			const result = await provider.recognizeStrokes(currentPageData.tldraw);
+			const currentHash = computeStrokesHash(currentPageData.tldraw);
+
+			if (result) {
+				setTranscript(result);
+				setStrokesHash(currentHash);
+				// Save transcript and hash to the file
+				currentPageData.meta.transcript = result;
+				currentPageData.meta.transcriptStrokesHash = currentHash;
+				await props.plugin.app.vault.modify(
+					props.drawingFileRef,
+					stringifyPageData(currentPageData),
+				);
+			}
+			return result;
+		} catch (e) {
+			new Notice("OCR recognition failed.");
+			return null;
+		} finally {
+			setIsRecognizing(false);
+		}
+	};
+
+	const needsOcrUpdate = async (): Promise<boolean> => {
+		// No transcript yet - needs OCR
+		if (!transcript) return true;
+
+		// Check if strokes have changed
+		const currentPageData = await getInkFileData(props.plugin, props.drawingFileRef);
+		if (!currentPageData) return false;
+
+		const currentHash = computeStrokesHash(currentPageData.tldraw);
+		return currentHash !== strokesHash;
+	};
+
 	const commonExtendedOptions = [
 		{
-			text: 'Copy drawing',
+			text: "Copy drawing",
 			action: async () => {
 				await rememberDrawingFile(props.plugin, props.drawingFileRef);
-			}
-		},
-		{
-			text: 'Open drawing',
-			action: async () => {
-				openInkFile(props.plugin, props.drawingFileRef)
-			}
-		},
-		{
-			text: 'Remove embed',
-			action: () => {
-				props.remove()
 			},
 		},
-	]
+		{
+			text: "Open drawing",
+			action: async () => {
+				openInkFile(props.plugin, props.drawingFileRef);
+			},
+		},
+		{
+			text: isRecognizing ? "Recognizing..." : "Copy OCR text",
+			action: async () => {
+				if (isRecognizing) return;
+
+				let textToCopy = transcript;
+
+				// Run OCR if no transcript exists or strokes have changed
+				if (await needsOcrUpdate()) {
+					textToCopy = await runOcrRecognition() ?? undefined;
+				}
+
+				if (textToCopy) {
+					navigator.clipboard.writeText(textToCopy);
+					new Notice("OCR text copied to clipboard.");
+				}
+			},
+		},
+		{
+			text: "Remove embed",
+			action: () => {
+				props.remove();
+			},
+		},
+	];
 
 	////////////
 
-	return <>
+	return (
 		<div
-			ref = {embedContainerElRef}
-			className = {classNames([
-				'ddc_ink_embed',
-				'ddc_ink_drawing-embed',
+			ref={embedContainerElRef}
+			className={classNames([
+				"ddc_ink_embed",
+				"ddc_ink_drawing-embed",
 			])}
-			style = {{
+			style={{
 				// Must be padding as margin creates codemirror calculation issues
-				paddingTop: '1em',
-				paddingBottom: '0.5em',
+				paddingTop: "1em",
+				paddingBottom: "0.5em",
 			}}
 		>
 			{/* Include another container so that it's height isn't affected by the padding of the outer container */}
 			<div
-				className = 'ddc_ink_resize-container'
-				ref = {resizeContainerElRef}
-				style = {{
-					width: embedWidthRef.current + 'px',
-					height: embedWidthRef.current / embedAspectRatioRef.current + 'px',
-					position: 'relative', // For absolute positioning inside
-					left: '50%',
-					translate: '-50%',
+				className="ddc_ink_resize-container"
+				ref={resizeContainerElRef}
+				style={{
+					width: embedWidthRef.current + "px",
+					height:
+						embedWidthRef.current /
+							embedAspectRatioRef.current +
+						"px",
+					position: "relative", // For absolute positioning inside
+					left: "50%",
+					translate: "-50%",
 				}}
 			>
-			
 				<DrawingEmbedPreviewWrapper
-					plugin = {props.plugin}
-					onReady = {() => {}}
-					drawingFile = {props.drawingFileRef}
-					onClick = { async () => {
+					plugin={props.plugin}
+					onReady={() => {}}
+					drawingFile={props.drawingFileRef}
+					onClick={async () => {
 						// dispatch({ type: 'global-session/setActiveEmbedId', payload: embedId })
 						switchToEditMode();
 					}}
 				/>
-			
-				<TldrawDrawingEditorWrapper
-					onReady = {() => {}}
-					plugin = {props.plugin}
-					drawingFile = {props.drawingFileRef}
-					save = {props.saveSrcFile}
-					embedded
-					saveControlsReference = {registerEditorControls}
-					closeEditor = {saveAndSwitchToPreviewMode}
-					extendedMenu = {commonExtendedOptions}
-					resizeEmbed = {resizeEmbed}
-				/>
 
-			</div>				
+				<TldrawDrawingEditorWrapper
+					onReady={() => {}}
+					plugin={props.plugin}
+					drawingFile={props.drawingFileRef}
+					save={handleSave}
+					embedded
+					saveControlsReference={registerEditorControls}
+					closeEditor={saveAndSwitchToPreviewMode}
+					extendedMenu={commonExtendedOptions}
+					resizeEmbed={resizeEmbed}
+				/>
+			</div>
 		</div>
-	</>;
+	);
 
 	//// Helper functions
 	/////////////////////
@@ -172,30 +262,38 @@ export function DrawingEmbed (props: {
 		editorControlsRef.current = handlers;
 	}
 
+	function handleSave(pageData: InkFileData) {
+		lastSavedPageDataRef.current = pageData;
+		return props.saveSrcFile(pageData);
+	}
+
 	function resizeEmbed(pxWidthDiff: number, pxHeightDiff: number) {
-		if(!resizeContainerElRef.current) return;
-		const maxWidth = getFullPageWidth(embedContainerElRef.current)
-		if(!maxWidth) return;
+		if (!resizeContainerElRef.current) return;
+		const maxWidth = getFullPageWidth(embedContainerElRef.current);
+		if (!maxWidth) return;
 
 		let destWidth = embedWidthRef.current + pxWidthDiff;
-		if(destWidth < 350) destWidth = 350;
-		if(destWidth > maxWidth) destWidth = maxWidth;
-		
-		const curHeight = resizeContainerElRef.current.getBoundingClientRect().height;
+		if (destWidth < 350) destWidth = 350;
+		if (destWidth > maxWidth) destWidth = maxWidth;
+
+		const curHeight =
+			resizeContainerElRef.current.getBoundingClientRect().height;
 		let destHeight = curHeight + pxHeightDiff;
-		if(destHeight < 150) destHeight = 150;
+		if (destHeight < 150) destHeight = 150;
 
 		embedWidthRef.current = destWidth;
 		embedAspectRatioRef.current = destWidth / destHeight;
-		resizeContainerElRef.current.style.width = embedWidthRef.current + 'px';
-		resizeContainerElRef.current.style.height = destHeight + 'px';
+		resizeContainerElRef.current.style.width = embedWidthRef.current + "px";
+		resizeContainerElRef.current.style.height = destHeight + "px";
 		// props.setEmbedProps(embedHeightRef.current); // NOTE: Can't do this here because it causes the embed to reload
 	}
 	function applyEmbedHeight() {
-		if(!resizeContainerElRef.current) return;
-		resizeContainerElRef.current.style.width = embedWidthRef.current + 'px';
-		const curWidth = resizeContainerElRef.current.getBoundingClientRect().width;
-		resizeContainerElRef.current.style.height = curWidth/embedAspectRatioRef.current + 'px';
+		if (!resizeContainerElRef.current) return;
+		resizeContainerElRef.current.style.width = embedWidthRef.current + "px";
+		const curWidth =
+			resizeContainerElRef.current.getBoundingClientRect().width;
+		resizeContainerElRef.current.style.height =
+			curWidth / embedAspectRatioRef.current + "px";
 	}
 
 	// function resetEmbedHeight() {
@@ -209,39 +307,47 @@ export function DrawingEmbed (props: {
 	// }
 
 	function switchToEditMode() {
-		verbose('Set DrawingEmbedState: loadingEditor')
+		verbose("Set DrawingEmbedState: loadingEditor");
 		applyEmbedHeight();
 		setEmbedState(DrawingEmbedState.loadingEditor);
 	}
 
 	async function saveAndSwitchToPreviewMode() {
-		verbose('Set DrawingEmbedState: loadingPreview');
+		verbose("Set DrawingEmbedState: loadingPreview");
 
-		if(editorControlsRef.current) {
+		if (editorControlsRef.current) {
 			await editorControlsRef.current.saveAndHalt();
 		}
-		
+
 		setEmbedState(DrawingEmbedState.loadingPreview);
 		props.setEmbedProps(embedWidthRef.current, embedAspectRatioRef.current);
+		// Run OCR in the background after the editor has fully saved and closed
+		if (props.onEditorClosed) {
+			props.onEditorClosed(lastSavedPageDataRef.current);
+		}
 	}
 
 	function handleResize() {
 		const maxWidth = getFullPageWidth(embedContainerElRef.current);
 		if (resizeContainerElRef.current) {
-			resizeContainerElRef.current.style.maxWidth = maxWidth + 'px';
-			const curWidth = resizeContainerElRef.current.getBoundingClientRect().width;
-			resizeContainerElRef.current.style.height = curWidth/embedAspectRatioRef.current + 'px';
+			resizeContainerElRef.current.style.maxWidth = maxWidth + "px";
+			const curWidth =
+				resizeContainerElRef.current.getBoundingClientRect().width;
+			resizeContainerElRef.current.style.height =
+				curWidth / embedAspectRatioRef.current + "px";
 		}
-	};
-};
-
+	}
+}
 
 export default DrawingEmbed;
 
 ////////
 ////////
 
-async function refreshPageData(plugin: InkPlugin, file: TFile): Promise<InkFileData> {
+async function refreshPageData(
+	plugin: InkPlugin,
+	file: TFile,
+): Promise<InkFileData> {
 	const v = plugin.app.vault;
 	const pageDataStr = await v.read(file);
 	const pageData = JSON.parse(pageDataStr) as InkFileData;
